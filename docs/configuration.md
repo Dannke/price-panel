@@ -210,3 +210,6 @@ Discovery и сбор Wildberries: `python -m price_panel discover / parse
 параметр `dest` в запросе `u-card/cards/v4/detail` (вкладка Network). Регион
 из геосервиса WB (`user-geo-data`) для этого не подходит: с ним карточки
 отвечали 498 (разведка 11.10.2026).
+## Подключение команды партий
+
+`PANEL_BATCH_DSN` задаёт PostgreSQL для явной команды `panel-batch apply`. Предложение `panel-batch propose` читает только сохранённый JSON. Для проекта локальной приёмки используйте изолированное подключение на порту 5434.

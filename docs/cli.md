@@ -149,3 +149,8 @@ powershell -ExecutionPolicy Bypass -File scripts\register_windows_task.ps1
 коду ежедневная задача повторяет прогон через `schedule.block_retry_delay_hours`.
 
 `130` — прервано по Ctrl+C.
+## Партии WB
+
+`python -m price_panel panel-batch propose <кандидаты.json> <план.json>` строит предложение локально. JSON содержит `batch_id`, `marketplace` (`wb`), `category`, `entered_on`, `seed`, `reason`, `size`, `tail_per_page`, списки `top` и `tail` с полями `sku`, `position`, `page`, необязательным `url`, а также `ever_skus` со всеми ранее включёнными SKU площадки. Максимум 30 SKU, для 30 квоты 12 и 18. Недобор записывается по каждой группе.
+
+`python -m price_panel panel-batch apply <утверждённый-план.json>` использует явно заданный `PANEL_BATCH_DSN`. Проверка версии и состава предшествует записи. Повтор того же плана возвращает прежний результат. Изменённый план с прежним ID и пересечение с любым прежним SKU вызывают конфликт. Для локальной проверки используйте отдельную БД с `test` в имени на порту 5434. Дата вступления должна наступить к моменту применения.
