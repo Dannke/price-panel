@@ -21,7 +21,7 @@ import datetime as dt
 import sys
 from pathlib import Path
 
-from price_panel.app import discovery, pipeline, scheduler
+from price_panel.app import discovery, panel_batch, pipeline, scheduler
 from price_panel.app.settings import Settings, SettingsError, load_settings
 from price_panel.core.models import OZON, WB
 from price_panel.infra import backup, config, notify
@@ -386,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "notify", help="проверить Telegram-бота: тестовое сообщение или id чата"
     ).set_defaults(func=cmd_notify)
+    panel_batch.register(commands)
     return parser
 
 
@@ -398,7 +399,7 @@ def main(argv=None) -> int:
         problem = "Настройки: {}".format(exc)
     except DatabaseError as exc:
         problem = "PostgreSQL: {} (проверьте PG_DSN в .env и что база запущена)".format(exc)
-    except (discovery.DiscoveryError, pipeline.ParseLockBusy, FileNotFoundError) as exc:
+    except (discovery.DiscoveryError, pipeline.ParseLockBusy, FileNotFoundError, ValueError) as exc:
         problem = str(exc)
     except KeyboardInterrupt:
         log.warning("Прервано пользователем")

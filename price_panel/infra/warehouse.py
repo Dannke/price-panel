@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from price_panel.core.models import OZON
+from price_panel.core.panel_batch import BatchPlan
 from price_panel.core.sampling import PanelPick
 from price_panel.infra import config, db
 from price_panel.infra.logger import get_logger
@@ -40,6 +41,7 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 # разных маркетплейсов друг друга не ждут.
 MIGRATION_LOCK = 72_001
 PARSE_LOCK = 72_002
+BATCH_LOCK = 72_003
 
 MIGRATIONS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -409,6 +411,136 @@ class Warehouse:
             return added
 
         return self.run(insert)
+
+    def apply_panel_batch(self, plan: BatchPlan) -> str:
+        """Применяет именно утверждённый список. Новая строка panel, партия и её
+        участники записываются вместе. Повтор безопасен после потери подтверждения commit.
+        """
+        if self.marketplace != plan.marketplace:
+            raise ValueError("Площадка плана не совпадает с площадкой хранилища")
+        if not plan.picks:
+            return "empty"
+        skus = [item.candidate.sku for item in plan.picks]
+        digest = plan.digest()
+
+        def apply(cursor) -> str:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (BATCH_LOCK,))
+            cursor.execute(
+                "SELECT payload_sha256 FROM panel_batches_v1 WHERE batch_id = %s",
+                (plan.batch_id,),
+            )
+            previous = cursor.fetchone()
+            if previous:
+                if previous[0] != digest:
+                    raise ValueError(
+                        "Партия {} уже записана с другим содержимым".format(plan.batch_id)
+                    )
+                return "unchanged"
+            cursor.execute(
+                "SELECT sku FROM sku_panel WHERE marketplace = %s AND sku = ANY(%s)",
+                (self.marketplace, skus),
+            )
+            if conflicts := cursor.fetchall():
+                raise ValueError(
+                    "В плане есть прежние SKU: {}".format(", ".join(row[0] for row in conflicts))
+                )
+            self._capture_panel_baseline(cursor, plan)
+            cursor.execute(
+                """
+                INSERT INTO panel_batches_v1
+                    (batch_id, marketplace, category, entered_on, original, reason,
+                     parameters, payload_sha256)
+                VALUES (%s, %s, %s, %s, false, %s, %s::jsonb, %s)
+                """,
+                (
+                    plan.batch_id,
+                    plan.marketplace,
+                    plan.category,
+                    plan.entered_on,
+                    plan.reason,
+                    json.dumps(plan.payload(), ensure_ascii=False),
+                    digest,
+                ),
+            )
+            cursor.executemany(
+                """
+                INSERT INTO sku_panel (
+                    marketplace, sku, category, source, source_url, position, page, sampling_group,
+                    created_at, first_seen_at, last_seen_at
+                )
+                SELECT %s, %s, %s, 'replenishment', %s, %s, %s, %s, at_msk, at_msk, at_msk
+                FROM (
+                    SELECT %s::date::timestamp AT TIME ZONE 'Europe/Moscow' AS at_msk
+                ) AS effective
+                """,
+                [
+                    (
+                        plan.marketplace,
+                        pick.candidate.sku,
+                        plan.category,
+                        pick.candidate.url or None,
+                        pick.candidate.position,
+                        pick.candidate.page,
+                        pick.group,
+                        plan.entered_on,
+                    )
+                    for pick in plan.picks
+                ],
+            )
+            cursor.executemany(
+                """
+                INSERT INTO panel_batch_members_v1
+                    (batch_id, marketplace, sku, sampling_group, entered_on)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                [
+                    (
+                        plan.batch_id,
+                        plan.marketplace,
+                        pick.candidate.sku,
+                        pick.group,
+                        plan.entered_on,
+                    )
+                    for pick in plan.picks
+                ],
+            )
+            return "applied"
+
+        return self.run(apply)
+
+    def _capture_panel_baseline(self, cursor, plan: BatchPlan) -> None:
+        cursor.execute(
+            """
+            WITH added AS (
+                INSERT INTO panel_batches_v1
+                    (batch_id, marketplace, category, entered_on, original, reason, parameters)
+                SELECT 'original:' || marketplace || ':' || category,
+                    marketplace, category, min((created_at AT TIME ZONE 'Europe/Moscow')::date),
+                    true, 'Зафиксированный состав по известным датам sku_panel',
+                    '{"version":"panel-batch-v1","historical_quality":"historical_estimate"}'::jsonb
+                FROM sku_panel
+                WHERE marketplace = %s AND category = %s
+                GROUP BY marketplace, category
+                ON CONFLICT (batch_id) DO NOTHING
+                RETURNING batch_id, marketplace, category
+            )
+            INSERT INTO panel_batch_members_v1
+                (batch_id, marketplace, sku, sampling_group, entered_on, exited_on)
+            SELECT a.batch_id, p.marketplace, p.sku, p.sampling_group,
+                (p.created_at AT TIME ZONE 'Europe/Moscow')::date,
+                (p.deactivated_at AT TIME ZONE 'Europe/Moscow')::date
+            FROM added a JOIN sku_panel p USING (marketplace, category)
+            """,
+            (plan.marketplace, plan.category),
+        )
+        cursor.execute(
+            "SELECT entered_on FROM panel_batches_v1 "
+            "WHERE marketplace = %s AND category = %s AND original",
+            (plan.marketplace, plan.category),
+        )
+        baseline = cursor.fetchone()
+        if baseline is None or baseline[0] > plan.entered_on:
+            raise ValueError("Категория не существовала на дату вступления партии")
 
     def touch_seen(self, skus: Iterable[str]) -> int:
         """Отмечает, что SKU из panel снова встретились в выдаче."""
